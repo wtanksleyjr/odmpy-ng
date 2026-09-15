@@ -15,5 +15,5 @@
     "skip_reencode": 0,
     "encoding": "aac",
     "book_dir_template": "{author}/{title} - {id}",
-    "encoder_count": 4
+    "encoder_count": 1
 }

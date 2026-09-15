@@ -1,7 +1,6 @@
 services:
   odmpy-ng:
     image: odmpy-ng:dev
-    shm_size: 2gb
     build:
       context: .
       dockerfile: Dockerfile
@@ -16,5 +15,11 @@ services:
       - ${AUDIOBOOK_TMP}:/tmp-downloads
       - ./:/app:ro
     entrypoint: ["/entrypoint.sh"]
+    cpu_shares: 512
     command: []
     restart: no
+    deploy:
+      resources:
+        limits:
+          cpus: '2.0'      # Limits to a maximum of 2 CPU core
+          memory: 2G       # Treats 2GB of memory as a hard limit
