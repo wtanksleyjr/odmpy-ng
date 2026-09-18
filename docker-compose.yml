@@ -16,10 +16,12 @@ services:
       - ./:/app:ro
     entrypoint: ["/entrypoint.sh"]
     cpu_shares: 512
+    oom_score_adj: 1000
+    mem_limit: 1.5g
     command: []
     restart: no
     deploy:
       resources:
         limits:
           cpus: '2.0'      # Limits to a maximum of 2 CPU core
-          memory: 2G       # Treats 2GB of memory as a hard limit
+          memory: 1.5G     # Hard limit to prevent exhausting host RAM
