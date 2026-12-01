@@ -2,26 +2,22 @@
 """
     Converted Overdrive Audiobook Scraper using Playwright's Synchronous API.
 """
-from dataclasses import dataclass, field, InitVar
-from typing import Tuple, Any, Optional
+from dataclasses import dataclass
+from typing import Any, Optional, Tuple
 import os
 import io
+import re
 import time
 import sys
 import json
+import base64
 import pathlib
+from urllib.parse import urlparse, quote_plus, parse_qs, unquote
 import convert_metadata
 from convert_metadata import to_hms
 from atomicwrites import atomic_write
 from playwright.sync_api import sync_playwright
 import overdrive_download
-
-class Keys:
-    ARROW_LEFT = "ArrowLeft"
-    ARROW_RIGHT = "ArrowRight"
-    PAGE_UP = "PageUp"
-    PAGE_DOWN = "PageDown"
-    ESCAPE = "Escape"
 
 def normalize_sublibrary_name(library: str) -> str:
     "Make a token like the api's subsite name from the user-friendly name"
@@ -144,58 +140,6 @@ class Scraper:
             cookies.insert_into_context(self.context)
 
         self.page = self.context.new_page()
-        self.captured_jpg_urls = []
-        self.mp3_urls = {}
-
-        def on_response(response):
-            try:
-                url = response.url
-                url_lower = url.lower()
-
-                # Capture jpg images
-                if '.jpg' in url_lower:
-                    self.captured_jpg_urls.append(url)
-
-                # Capture mp3 parts
-                elif ".mp3" in url_lower:
-                    req = response.request
-                    original_url = req.url
-                    while req.redirected_from is not None:
-                        req = req.redirected_from
-                        original_url = req.url
-
-                    part_num = None
-                    # Case-sensitive "Part" split first
-                    if "Part" in original_url:
-                        try:
-                            part_id = original_url.split("Part")[1].split(".mp3")[0]
-                            part_num = int(part_id)
-                        except Exception:
-                            pass
-
-                    # Fallback case-insensitive matches
-                    if part_num is None:
-                        try:
-                            p_idx = url_lower.find("part")
-                            if p_idx != -1:
-                                sub = url_lower[p_idx + 4:]
-                                m_idx = sub.find(".mp3")
-                                if m_idx != -1:
-                                    import re
-                                    digits = re.findall(r'\d+', sub[:m_idx])
-                                    if digits:
-                                        part_num = int(digits[0])
-                        except Exception:
-                            pass
-
-                    if part_num is not None:
-                        if part_num not in self.mp3_urls:
-                            print(f"Snared live MP3 Part {part_num} URL: (Status: {response.status})")
-                            self.mp3_urls[part_num] = original_url
-            except Exception:
-                pass
-
-        self.page.on("response", on_response)
 
     def close(self):
         """Clean teardown to free system resources."""
@@ -224,7 +168,7 @@ class Scraper:
         """
         return Cookies(self.context.cookies())
 
-    def download_mp3_part(self, url: str, part_num: int, download_path: pathlib.Path) -> int:
+    def download_mp3_part(self, url: str, part_num: int, download_path: pathlib.Path, referer: Optional[str] = None) -> int:
         """
         Downloads an MP3 part from the given URL and saves it.
         """
@@ -234,17 +178,18 @@ class Scraper:
 
         print(f"Requesting part {part_num}: ", end="", flush=True)
 
+        headers = {"Referer": referer or self.page.url} if (referer or (self.page and self.page.url)) else {}
         max_retries = 4
         delay = 2
         response = None
         for attempt in range(1, max_retries + 1):
             try:
-                response = self.context.request.get(url)
+                response = self.context.request.get(url, headers=headers)
                 if response.ok:
                     break
                 else:
                     if attempt == 1:
-                        print(f"failed status {response.status}")
+                        print(f"failed status {response.status} (has_cmpt={'cmpt=' in url}, {url.split('?')[0]})")
                     print(f"  [Retry {attempt}/{max_retries}] requesting part {part_num}: ", end="", flush=True)
             except Exception as e:
                 if attempt == 1:
@@ -494,620 +439,264 @@ class Scraper:
 
         return books
 
-    def get_part_basename(self, part: int) -> str:
-        return f"part{part:02d}"
-
     def get_book(self, bookinfo: dict, download_path: pathlib.Path, config: dict) -> list[Tuple[str, str, str]]:
         """
-            Downloads selected audiobook.
+            Downloads selected audiobook using OverDrive's window.bData manifest.
         """
-        # Reset captured media URLs to ensure stale URLs from prior books are not carried over when reusing the Scraper session
-        self.mp3_urls = {}
-        self.captured_jpg_urls = []
-
         overdrive_download.download_thunder_metadata(self.context, bookinfo["id"], download_path / 'info.json')
         selected_title_link = bookinfo["link"]
         if not selected_title_link.startswith("http"):
             selected_title_link = f"{self.base_url}{selected_title_link}"
 
-        self.page.goto(selected_title_link)
-        playback_toggle = self.page.locator('.playback-toggle').first
-        playback_toggle.wait_for(state="visible", timeout=15000)
+        captured_manifest: Optional[dict] = None
+        captured_mp3_urls: dict[int, str] = {}
 
-        timeline_length_locator = self.page.locator('.timeline-end-minutes .place-phrase-visual').first
-        timeline_length_locator.wait_for(state="visible", timeout=5050)
-        contents = timeline_length_locator.text_content()
-        if not contents:
-            raise Exception("Failed to fetch timeline length")
-        expected_time = contents.replace("-", "").strip()
+        def _extract_part_num_from_url(url: str) -> Optional[int]:
+            try:
+                qs = parse_qs(urlparse(url).query)
+                if "cmpt" in qs and qs["cmpt"]:
+                    b64_part = unquote(qs["cmpt"][0]).split("--", 1)[0]
+                    padding = "=" * (-len(b64_part) % 4)
+                    payload = json.loads(base64.b64decode(b64_part + padding).decode("utf-8"))
+                    if isinstance(payload, dict) and "spine" in payload:
+                        return int(payload["spine"]) + 1
+            except Exception:
+                pass
+            m = re.search(r"Part(\d+)\.mp3", url, re.IGNORECASE)
+            return int(m.group(1)) if m else None
 
-        print(f"Final book should be ~{expected_time} in length.")
+        def _on_manifest_response(response):
+            nonlocal captured_manifest
+            try:
+                ct = response.headers.get("content-type", "").lower()
+                url = response.url
+                if ".mp3" in url.lower() and "silence.mp3" not in url.lower() and "cmpt=" in url:
+                    req = response.request
+                    orig_url = req.url
+                    while req.redirected_from is not None:
+                        req = req.redirected_from
+                        orig_url = req.url
+                    pnum = _extract_part_num_from_url(orig_url)
+                    if pnum is not None and pnum not in captured_mp3_urls:
+                        captured_mp3_urls[pnum] = orig_url
+                if captured_manifest is None:
+                    if response.status == 200 and "text/html" in ct and "listen.overdrive.com" in url.lower():
+                        parsed = _extract_bdata_from_html(response.text())
+                        if parsed is not None:
+                            captured_manifest = parsed
+                    elif "json" in ct or "openbook" in url.lower() or "manifest" in url.lower():
+                        data = response.json()
+                        if isinstance(data, dict) and "spine" in data:
+                            captured_manifest = data
+            except Exception:
+                pass
 
-        mp3_searcher = Mp3Searcher(self, expected_time, download_path)
-        if config.get('get-metadata'):
-            fn = download_path / "chs.json"
-            if not fn.is_file():
-                download_path.mkdir(parents=True, exist_ok=True)
-                with open(fn, 'w', encoding='utf-8') as f:
-                    json.dump(mp3_searcher.chapter_markers, f, indent=2)
-            return mp3_searcher.chapter_markers
+        self.page.on("response", _on_manifest_response)
+        try:
+            self.page.goto(selected_title_link)
+            self.page.locator('.playback-toggle').first.wait_for(state="visible", timeout=15000)
 
-        print("Getting files")
-        part_num = 1
-        # Skip parts that have already been contiguous-resolved during startup scan
-        while part_num in mp3_searcher.part_to_seconds and mp3_searcher.part_to_seconds[part_num] > 0:
-            part_num += 1
+            book_info = captured_manifest
+            if not book_info:
+                book_info = _find_bdata_in_page(self.page)
 
-        while True:
-            # Terminate if we have downloaded all expected parts according to metadata
-            if mp3_searcher.max_parts is not None:
-                if part_num > mp3_searcher.max_parts:
-                    print(f"All {mp3_searcher.max_parts} expected parts are fully downloaded. Finishing download process.")
-                    break
-            else:
-                if mp3_searcher.downloaded_duration >= mp3_searcher.expected_duration - 30:
-                    break
+            if not book_info or "spine" not in book_info:
+                raise Exception(f"Failed to load audiobook manifest (BIF.map / window.bData) at {self.page.url}")
 
-            has_part_duration = part_num in mp3_searcher.part_durations
+            parsed_url = urlparse(self.page.url)
+            prefix = f"{parsed_url.scheme}://{parsed_url.netloc}"
 
-            if has_part_duration:
-                # Part is already downloaded on disk (e.g., from pre-determination or prior run)
-                # Register its cumulative timeline offset since it's now contiguous!
-                dur = mp3_searcher.part_durations[part_num]
-                new_duration = mp3_searcher.downloaded_duration + dur
-                mp3_searcher.register_downloaded_part(part_num, new_duration)
-                progress = (new_duration / mp3_searcher.expected_duration) * 100.0
-                print(f"Found part {part_num} ending at {to_hms(new_duration)} / {to_hms(mp3_searcher.expected_duration)} - {progress:.2f}%")
-                part_num += 1
-                continue
+            spine = book_info["spine"]
+            total_duration = sum(int(p.get("audio-duration", 0)) for p in spine)
+            print(f"Final book should be ~{to_hms(total_duration)} in length ({len(spine)} parts).")
 
-            # This part MIGHT be seen by the scan, but not downloaded; should be rare, but let's do it.
-            url = mp3_searcher.get_url(part_num)
-            if url:
-                length = self.download_mp3_part(url, part_num, download_path)
-                if length:
-                    mp3_searcher.part_durations[part_num] = length
-                    # We don't move to the next part, let the loop start handle it.
-                    continue
-                else:
-                    raise Exception(f"Download failed for part {part_num}")
+            chapter_markers = _extract_chapters_from_bdata(book_info, bookinfo.get("title", ""))
+            if config.get('get-metadata'):
+                fn = download_path / "chs.json"
+                if not fn.is_file():
+                    download_path.mkdir(parents=True, exist_ok=True)
+                    with open(fn, 'w', encoding='utf-8') as f:
+                        json.dump(chapter_markers, f, indent=2)
+                return chapter_markers
 
-            # Otherwise we haven't visited this part yet, so seek to it!
-            lower_bound, upper_bound = mp3_searcher.set_bounds(part_num)
-            print(f"Missing part {part_num} between ({to_hms(lower_bound)}, {to_hms(upper_bound)})")
-            old_upper_bound = None
-            collapse_detected = False
-            soft_lower_bound = 15
-
-            while not mp3_searcher.has_url(part_num):
-                mp3_searcher.get_current_location()
-                if mp3_searcher.has_new_bounds():
-                    lower_bound, upper_bound = mp3_searcher.set_bounds(part_num)
-                    print(f"Missing part {part_num} between ({to_hms(lower_bound)}, {to_hms(upper_bound)})")
-
-                if upper_bound == old_upper_bound:
-                    if not mp3_searcher.move_to(lower_bound) or mp3_searcher.get_current_location() > lower_bound + 5:
-                        print("Normal seek failed to get near lower bound. trying anyhow...")
-                    if mp3_searcher.has_new_bounds():
-                        continue
-                    old_loc = mp3_searcher.current_location
-                    span = max(upper_bound - old_loc, 30)
+            print("Getting files")
+            for part_num, part in enumerate(spine, start=1):
+                part_path = download_path / f"part{part_num:02d}.mp3"
+                if part_path.is_file():
                     try:
-                        playback_toggle.click()
-                        while old_loc == mp3_searcher.get_current_location():
-                            time.sleep(1)
-                        elapsed = 0
-                        while not mp3_searcher.has_url(part_num) and elapsed < span:
-                            time.sleep(2)
-                            elapsed += 2
-                            mp3_searcher.get_current_location()
-                    finally:
-                        playback_toggle.click()
-                    if mp3_searcher.has_url(part_num):
-                        continue
-                    raise Exception(f"Need more precise search between {to_hms(lower_bound)} and {to_hms(upper_bound)}, am at {to_hms(mp3_searcher.current_location)}")
+                        existing_dur = convert_metadata.get_mp3_duration(part_path)
+                        if existing_dur > 0:
+                            print(f"Skipping existing Part {part_num} ({to_hms(existing_dur)}s)")
+                            continue
+                    except Exception:
+                        pass
+                    print(f"Found corrupt existing Part {part_num}, removing file from disk.")
+                    try:
+                        os.remove(part_path)
+                    except Exception as clean_err:
+                        print(f"Could not remove corrupt Part {part_num} file: {clean_err}")
 
-                old_upper_bound = upper_bound
+                if part_num not in captured_mp3_urls:
+                    if part_num == 1 and part.get("_comp_l") and "cmpt=" in part["_comp_l"]:
+                        captured_mp3_urls[1] = f"{prefix}/{part['_comp_l'].lstrip('/')}"
+                    else:
+                        sought = self.page.evaluate(
+                            """(idx) => {
+                                const spool = window.BIF && window.BIF.objects && window.BIF.objects.spool;
+                                if (spool && spool.components && spool.components[idx]) {
+                                    spool.seek(spool.components[idx], 0);
+                                    return true;
+                                }
+                                return false;
+                            }""",
+                            part_num - 1,
+                        )
+                        if sought:
+                            deadline = time.time() + 10.0
+                            while part_num not in captured_mp3_urls and time.time() < deadline:
+                                self.page.wait_for_timeout(150)
 
-                if not collapse_detected and lower_bound == upper_bound:
-                    upper_bound = mp3_searcher.expected_duration
-                    collapse_detected = True
-
-                middle = (lower_bound + upper_bound) // 2
-                if lower_bound + soft_lower_bound + 1 < middle:
-                    mp3_searcher.move_to(lower_bound + soft_lower_bound + 1)
-                    soft_lower_bound *= 2
-
-                if mp3_searcher.has_new_bounds():
-                    continue
-
-                div_point = upper_bound
-                halvings = 0
-                while not mp3_searcher.has_new_bounds() and div_point > lower_bound + soft_lower_bound + 15:
-                    div_point = (lower_bound + soft_lower_bound + div_point) // 2
-                    halvings += 1
-                    mp3_searcher.move_to(div_point)
-
-                if mp3_searcher.has_new_bounds():
-                    continue
-
-                if not mp3_searcher.move_to(mp3_searcher.lower_bound) and not mp3_searcher.has_new_bounds():
-                    print("Pivot move failed to yield url.")
+                part_url = captured_mp3_urls.get(part_num) or f"{prefix}/{part['path'].lstrip('/')}"
+                if not self.download_mp3_part(part_url, part_num, download_path):
+                    raise Exception(f"Download failed for part {part_num}")
+        finally:
+            self.page.remove_listener("response", _on_manifest_response)
 
         print("Downloaded complete audio")
 
-        # Fetch the cover image using Overdrive's Thunder API metadata (info.json) and construct Libby's high-res CDN resize URL
-        cover_image_url = None
-        info_json_path = download_path / 'info.json'
-
-        if info_json_path.exists():
-            print(f"Reading Thunder API metadata from {info_json_path} to locate high-res cover image...")
-            try:
-                with open(info_json_path, 'r', encoding='utf-8') as f:
-                    meta = json.load(f)
-                covers = meta.get("covers", {})
-                best_cover_key = None
-                for key in ["cover510Wide", "cover300Wide", "cover150Wide"]:
-                    if key in covers and covers[key].get("href"):
-                        best_cover_key = key
-                        break
-
-                if best_cover_key:
-                    orig_href = covers[best_cover_key]["href"]
-                    print(f"Found best cover from Thunder metadata ({best_cover_key}): {orig_href}")
-
-                    from urllib.parse import urlparse, quote_plus
-                    parsed = urlparse(orig_href)
-                    path = parsed.path
-
-                    # Upgrade ImageType-150 or ImageType-400 to ImageType-100 (highest quality original) if possible
-                    if 'ImageType-150' in path:
-                        path = path.replace('ImageType-150', 'ImageType-100').replace('IMG150.JPG', 'IMG100.JPG').replace('img150.jpg', 'img100.jpg')
-                    elif 'ImageType-400' in path:
-                        path = path.replace('ImageType-400', 'ImageType-100').replace('IMG400.JPG', 'IMG100.JPG').replace('img400.jpg', 'img100.jpg')
-
-                    # Construct high-resolution Libby CDN resize URL
-                    cover_image_url = f"https://ic.od-cdn.com/resize?type=auto&width=1400&quality=95&force=true&height=1400&url={quote_plus(path)}"
-                    print(f"Constructed Libby CDN high-res cover URL: {cover_image_url}")
-            except Exception as e:
-                print(f"Warning: Failed to extract cover from Thunder metadata JSON: {e}")
-
-        # Fallback to the old method of capturing cover from page network traffic if needed
-        if not cover_image_url:
-            print("Falling back to capturing cover from page network traffic...")
-            captured_url = next(
-                (url for url in mp3_searcher.captured_jpg_urls if 'listen.overdrive.com' in url.lower()),
-                next(
-                    (url for url in mp3_searcher.captured_jpg_urls if 'od-cdn.com' in url.lower()),
-                    next(
-                        (url for url in mp3_searcher.captured_jpg_urls),
-                        None
-                    )
-                )
-            )
-            if captured_url:
-                from urllib.parse import urlparse, quote_plus, parse_qs, urlencode, urlunparse
-                try:
-                    parsed = urlparse(captured_url)
-                    path = parsed.path
-
-                    if 'ic.od-cdn.com' in parsed.netloc and 'resize' in parsed.path:
-                        query = parse_qs(parsed.query)
-                        query['width'] = ['1400']
-                        query['height'] = ['1400']
-                        query['quality'] = ['95']
-                        if 'url' in query and query['url']:
-                            nested_url = query['url'][0]
-                            if 'ImageType-150' in nested_url:
-                                nested_url = nested_url.replace('ImageType-150', 'ImageType-100').replace('IMG150.JPG', 'IMG100.JPG').replace('img150.jpg', 'img100.jpg')
-                            elif 'ImageType-400' in nested_url:
-                                nested_url = nested_url.replace('ImageType-400', 'ImageType-100').replace('IMG400.JPG', 'IMG100.JPG').replace('img400.jpg', 'img100.jpg')
-                            query['url'] = [nested_url]
-                        new_query = urlencode(query, doseq=True)
-                        cover_image_url = urlunparse(parsed._replace(query=new_query))
-                    else:
-                        if 'ImageType-150' in path:
-                            path = path.replace('ImageType-150', 'ImageType-100').replace('IMG150.JPG', 'IMG100.JPG').replace('img150.jpg', 'img100.jpg')
-                        elif 'ImageType-400' in path:
-                            path = path.replace('ImageType-400', 'ImageType-100').replace('IMG400.JPG', 'IMG100.JPG').replace('img400.jpg', 'img100.jpg')
-                        cover_image_url = f"https://ic.od-cdn.com/resize?type=auto&width=1400&quality=95&force=true&height=1400&url={quote_plus(path)}"
-                except Exception as e:
-                    print(f"Warning: Failed to upgrade captured cover URL: {e}")
-                    cover_image_url = captured_url
+        cover_image_url = _get_highres_cover_url(download_path / 'info.json')
+        if not cover_image_url and book_info.get("-odread-furbish-uri"):
+            cover_image_url = f"{prefix}/{book_info['-odread-furbish-uri'].lstrip('/')}"
 
         cover_path = os.path.abspath(download_path / "cover.jpg")
-
         if cover_image_url:
             print(f"Downloading cover image: {cover_image_url}")
             overdrive_download.download_cover(self.context, cover_image_url, cover_path, config.get("abort_on_warning", False))
         else:
             print("Warning: No candidate cover image URL (.jpg) was found.")
 
-        return mp3_searcher.chapter_markers
+        return chapter_markers
 
-@dataclass
-class Mp3Searcher:
-    scraper: Scraper
-    page: Any = field(init=False)
-    expected_length: InitVar[str]
-    download_path: pathlib.Path
-    downloaded_duration: int = field(default=0)
-    expected_duration: int = field(init=False)
-    marked_new_bounds: bool = field(default=False)
-    part_num: int = field(init=False)
-    lower_part: int = field(init=False)
-    upper_part: int = field(init=False)
-    lower_bound: int = field(init=False)
-    upper_bound: int = field(init=False)
 
-    timeline_current_time: Any = field(init=False)
-    chapter_table_open: Any = field(init=False)
-    chapter_previous: Any = field(init=False)
-    chapter_next: Any = field(init=False)
-
-    mp3_urls: dict[int, str] = field(default_factory=dict)
-    captured_jpg_urls: list[str] = field(default_factory=list)
-    seen_parts: set[int] = field(default_factory=set)
-    chapter_seconds: list[int] = field(default_factory=list)
-    part_to_seconds: dict[int, int] = field(default_factory=dict)
-    seconds_to_part: dict[int, int] = field(default_factory=dict)
-    chapter_markers: list[tuple[str, str, str]] = field(default_factory=list)
-    part_durations: dict[int, int] = field(default_factory=dict)
-
-    def __post_init__(self, expected_length: str):
-        self.mp3_urls = self.scraper.mp3_urls
-        self.captured_jpg_urls = self.scraper.captured_jpg_urls
-        self.page = self.scraper.page
-        self.expected_duration = convert_metadata.to_seconds(expected_length)
-        self.part_to_seconds[1] = 0
-        self.seconds_to_part[0] = 1
-        self.part_num = 1
-        self.seen_parts.add(1)
-        self.upper_bound = self.lower_bound = self.lower_part = self.upper_part = -1
-
-        self.max_parts: Optional[int] = None
-        info_json_path = self.download_path / "info.json"
-        if info_json_path.exists():
-            try:
-                with open(info_json_path, 'r', encoding='utf-8') as f:
-                    meta = json.load(f)
-                if "formats" in meta and isinstance(meta["formats"], list):
-                    for fmt in meta["formats"]:
-                        if isinstance(fmt, dict) and "partCount" in fmt:
-                            self.max_parts = int(fmt["partCount"])
-                            print(f"Loaded partCount from info.json: {self.max_parts} parts expected.")
-                            break
-            except Exception as e:
-                print(f"Warning: Could not parse partCount from info.json: {e}")
-
-        self.timeline_current_time = self.page.locator('.timeline-start-minutes .place-phrase-visual').first
-        self.chapter_table_open = self.page.locator('.chapter-bar-title-button').first
-        self.chapter_previous = self.page.locator('.chapter-bar-prev-button').first
-        self.chapter_next = self.page.locator('.chapter-bar-next-button').first
-
-        # Scan for already existing parts first to populate our state correctly
-        self.scan_existing_parts()
-
-        self.__build_chapters(expected_length)
-        self.get_current_location()
-
-    def scan_existing_parts(self):
-        self.part_durations = {}
-        # Scan for existing parts on disk
-        for pn in range(1, 250):
-            fn = f"part{pn:02d}.mp3"
-            full_p = self.download_path / fn
-            if os.path.isfile(full_p):
-                duration = convert_metadata.get_mp3_duration(full_p)
-                if duration > 0:
-                    self.part_durations[pn] = duration
-                    print(f"Scanned existing Part {pn}: duration={to_hms(duration)}s")
-                else:
-                    print(f"Found corrupt existing Part {pn} (0 duration), removing file from disk.")
-                    try:
-                        os.remove(full_p)
-                    except Exception as clean_err:
-                        print(f"Could not remove corrupt Part {pn} file: {clean_err}")
-
-        # Now, register contiguous downloaded parts starting from Part 1
-        cumulative = 0
-        pn = 1
-        while pn in self.part_durations:
-            cumulative += self.part_durations[pn]
-            self.register_downloaded_part(pn, cumulative)
-            pn += 1
-
-        # In case we have something contiguous registered, update downloaded_duration
-        if pn > 1:
-            print(f"Starting contiguous resume duration: {to_hms(cumulative)} (up to part {pn-1})")
-
-    def find_bounds_at(self, location: int) -> tuple[tuple[int, int], tuple[int, int]]:
-        lower_part = max([p for p, s in self.part_to_seconds.items() if s <= location], default=0)
-        return self.find_bounds(lower_part)
-
-    def find_bounds(self, part_num: int) -> tuple[tuple[int, int], tuple[int, int]]:
-        lower_bound, lower_part = max([(s, p) for s, p in self.seconds_to_part.items()
-                                          if p <= part_num and s >= self.downloaded_duration
-                                       ],
-                                       default=(self.downloaded_duration, 0))
-        upper_bound, upper_part = min([(s, p) for s, p in self.seconds_to_part.items()
-                                        if s > lower_bound and p > part_num
-                                       ],
-                                       default=(self.expected_duration, max(self.part_to_seconds.keys(), default=1)))
-        return (lower_bound, upper_bound), (lower_part, upper_part)
-
-    def set_bounds(self, part_num: int) -> tuple[int, int]:
-        old_state = (self.part_num, (self.lower_bound, self.upper_bound), (self.lower_part, self.upper_part))
-        new_state = part_num, self.find_bounds(part_num)
-        if old_state == new_state:
-            raise Exception(f"ERROR: Double state bounds mismatch: {old_state}")
-        self.part_num, ((self.lower_bound, self.upper_bound), (self.lower_part, self.upper_part)) = new_state
-        self.marked_new_bounds = False
-        return self.lower_bound, self.upper_bound
-
-    def register_downloaded_part(self, part_num: int, downloaded_duration: int):
-        self.downloaded_duration = downloaded_duration
-        self.part_to_seconds[part_num] = downloaded_duration
-        self.seconds_to_part[downloaded_duration] = part_num
-        self.lower_bound = downloaded_duration
-
-    def __update_seen_parts(self):
-        urls_keys = set(self.mp3_urls.keys())
-        parts = urls_keys - self.seen_parts
-        if parts:
-            part = min(parts)
-            self.__add_part_sighting(part, self.current_location)
-            if self.current_location > self.lower_bound:
-                print(f"(Seen part {part} at {to_hms(self.current_location)} in chapter {self.chapter_containing(self.current_location)})")
-            self.seen_parts.add(part)
-
-        if parts or self.current_location in self.seconds_to_part:
-            return
-
-        second_range, part_range = self.find_bounds_at(self.current_location)
-        if not second_range[0] <= self.downloaded_duration:
-            return
-
-        if part_range[1] - part_range[0] == 1 and part_range[0] < self.part_num < part_range[1]:
-            self.__add_part_sighting(part_range[1], self.current_location)
-
-    def __add_part_sighting(self, part_num: int, location: int):
-        self.seconds_to_part.setdefault(location, part_num)
-        self.part_to_seconds.setdefault(part_num, location)
-
-    def __build_chapters(self, expected_length: str):
-        print("Parsing chapters index table...")
-        self.chapter_table_open.click()
-        self.page.wait_for_timeout(1000)
-
-        chapter_dialog_table = self.page.locator('.chapter-dialog-table').first
-        chapter_dialog_table.wait_for(state="visible", timeout=5000)
-
-        chapter_title_elements = chapter_dialog_table.locator('.chapter-dialog-row-button').all()
-        chapter_time_elements = chapter_dialog_table.locator('.place-phrase-visual').all()
-
-        if not chapter_title_elements or not chapter_time_elements:
-            raise Exception("No chapter elements found")
-
-        chapter_times = []
-        for ch, elem in enumerate(chapter_time_elements):
-            text = elem.text_content()
-            if text:
-                chapter_times.append(text)
-                self.chapter_seconds.append(convert_metadata.to_seconds(text))
-            else:
-                raise Exception(f"Blank space at chapter index {ch}")
-
-        for index, elem in enumerate(chapter_title_elements):
-            title = elem.text_content() or f"Chapter {index+1}"
-            end = chapter_times[index+1] if index+1 < len(chapter_times) else expected_length
-            self.chapter_markers.append((title.strip(), chapter_times[index], end))
-
-        # Sanity Check: All chapters must be valid and align with the book's total duration
-        # 1. Any chapter start time must be less than the expected book duration.
-        # 2. Chapter times must be in ascending order.
-        last_s = -1
-        for ch, s in enumerate(self.chapter_seconds):
-            if s >= self.expected_duration:
-                raise Exception(
-                    f"Sanity Check Failed: Chapter {ch+1} starts at {to_hms(s)} ({s}s), "
-                    f"which is at or after the official book length of {expected_length} ({self.expected_duration}s). "
-                    f"The table of contents is completely wrong/misaligned!"
-                )
-            if s < last_s:
-                raise Exception(
-                    f"Sanity Check Failed: Chapters are not in chronological order! "
-                    f"Chapter {ch+1} starts at {to_hms(s)} ({s}s) which is earlier than "
-                    f"Chapter {ch} which started at {to_hms(last_s)} ({last_s}s)."
-                )
-            last_s = s
-
-        self.page.keyboard.press("Escape")
-        self.page.wait_for_timeout(1000)
-
-        self.chapter_seconds.append(self.expected_duration)
-
-        loc = self.get_current_location()
-        self.move_to_chapter(0)
-        self.move_to_chapter(len(self.chapter_seconds) - 1)
-
-        # Give a small buffer time for the net response of the last part
-        self.page.wait_for_timeout(1000)
-
-        self.move_to_chapter(self.chapter_containing(loc))
-
-        if not self.get_url(1):
-            self.page.wait_for_timeout(1500)
-
-        # Fallback/validation: retrieve max_parts from seeking to the end if not already validated
-        seen_cand = set(self.seen_parts)
-        seen_cand.update(self.mp3_urls.keys())
-        if seen_cand:
-            highest_seen = max(seen_cand)
-            if self.max_parts is None:
-                self.max_parts = highest_seen
-                print(f"Dynamically determined max_parts = {self.max_parts} from the highest part number seen after seeking to the end.")
-            elif self.max_parts != highest_seen:
-                # If they are different, let's prefer the highest seen (as the user says, "That's always been reliable")
-                print(f"Loaded {self.max_parts} from info.json, but seek dance saw up to part {highest_seen}. Updating max_parts to {highest_seen}.")
-                self.max_parts = highest_seen
-
-    def get_url(self, part: int) -> Optional[str]:
-        return self.mp3_urls.get(part)
-
-    def has_url(self, part_num) -> bool:
-        return part_num in self.mp3_urls
-
-    def has_new_bounds(self) -> bool:
-        if self.marked_new_bounds:
-            return True
-        self.marked_new_bounds = True
-
-        if self.has_url(self.part_num):
-            return True
-        bounds, parts = self.find_bounds(self.part_num)
-        if bounds != (self.lower_bound, self.upper_bound) or parts != (self.lower_part, self.upper_part):
-            return True
-
-        self.marked_new_bounds = False
-        return False
-
-    def chapter_boundary_closest(self, target: int) -> tuple[Optional[int], Optional[int]]:
-        curr_dist = abs(target - self.current_location)
-        close_chaps = [(s, ch) for ch, s in enumerate(self.chapter_seconds) if abs(s - target) < curr_dist]
-        if not close_chaps:
-            return None, None
-        return min(close_chaps, key=lambda s: abs(s[0] - target))
-
-    def move_by_chapters(self, target: int) -> bool:
-        start = self.current_location
-        boundary, ch = self.chapter_boundary_closest(target)
-        if boundary is None or ch is None:
-            return False
-        self.move_to_chapter(ch)
-        return start != self.current_location or self.has_new_bounds()
-
-    def move_by_nudges(self, target: int, acceptable_bounds: tuple[int, int]) -> bool:
-        return self.__move_primitive(target, left=Keys.ARROW_LEFT, right=Keys.ARROW_RIGHT, bounds=acceptable_bounds)
-
-    def move_by_minutes(self, target: int, acceptable_bounds: tuple[int, int]) -> bool:
-        return self.__move_primitive(target, left=Keys.PAGE_UP, right=Keys.PAGE_DOWN, bounds=acceptable_bounds)
-
-    def __move_primitive(self, target: int, left: str, right: str, bounds: tuple[int, int]) -> bool:
-        bottom, top = bounds
-        def success(): return target + bottom < self.current_location <= target + top or self.has_new_bounds()
-
-        if success():
-            return True
-
-        # Focus before we send keys
+def _extract_bdata_from_html(html: str) -> Optional[dict]:
+    """Extracts window.bData JSON object from raw HTML."""
+    decoder = json.JSONDecoder()
+    for match in re.finditer(r"(?:window\.)?bData\s*=\s*\{", html):
         try:
-            self.page.locator('.playback-toggle').first.focus()
-        except Exception as e:
-            print(f"Warning: Failed to focus playback-toggle: {e}")
-
-        key = left if self.current_location > target else right
-        while not success():
-            old = self.current_location
-
-            self.page.keyboard.press(key)
-            self.page.wait_for_timeout(1000)
-            self.get_current_location()
-
-            if not success() and self.current_location == old:
-                return False
-        return self.current_location <= target < self.current_location + 15
-
-    def wait_for_location_near(self, target_seconds: int, timeout_ms: int = 8000) -> int:
-        start_time = time.time()
-        curr = self.current_location
-        while time.time() - start_time < timeout_ms / 1000.0:
-            s_text = self.timeline_current_time.text_content()
-            if s_text:
-                curr = convert_metadata.to_seconds(s_text)
-                if abs(curr - target_seconds) <= 15:
-                    self.current_location = curr
-                    self.__update_seen_parts()
-                    return curr
-            self.page.wait_for_timeout(200)
-        return self.get_current_location()
-
-    def move_forward_chapter(self, target_seconds_opt: Optional[int] = None) -> bool:
-        enabled = False
-        try:
-            enabled = self.chapter_next.is_enabled()
-            if enabled:
-                self.chapter_next.click()
-                if target_seconds_opt is not None:
-                    self.wait_for_location_near(target_seconds_opt, timeout_ms=8000)
-                else:
-                    self.page.wait_for_timeout(500)
+            data, _ = decoder.raw_decode(html, match.end() - 1)
+            if isinstance(data, dict) and "spine" in data:
+                return data
         except Exception:
             pass
-        self.get_current_location()
-        return enabled
+    return None
 
-    def get_current_location(self) -> int:
-        s = self.timeline_current_time.text_content()
-        if s is None:
-            raise Exception("Timeline counter read error")
-        self.current_location = convert_metadata.to_seconds(s)
-        self.__update_seen_parts()
-        return self.current_location
 
-    def move_to(self, goal: int) -> bool:
-        start = self.get_current_location()
-        if self.has_new_bounds():
-            return True
-        if goal - 15 < start <= goal:
-            return True
-
-        self.move_by_chapters(goal)
-
-        if not goal - 60 < self.current_location <= goal and not self.has_new_bounds():
-            self.move_by_minutes(goal, acceptable_bounds=(-60, 0))
-        if not goal - 15 < self.current_location <= goal and not self.has_new_bounds():
-            self.move_by_nudges(goal, acceptable_bounds=(-15, 0))
-
-        error = abs(self.current_location - goal)
-        direction = "backward" if self.current_location < goal else "forward"
-        explanation = " due to new chapter bounds" if self.has_new_bounds() else ""
-        error_description = "at commanded position" if goal - 15 < self.current_location <= goal else f"off by {to_hms(error)}s {direction}{explanation}"
-        print(f"Commanded move: {to_hms(start)} -> {to_hms(goal)}, arrived at {to_hms(self.current_location)}, {error_description}")
-        return True
-
-    def move_to_chapter(self, desired_chapter: int) -> int:
-        wants_end = (desired_chapter == len(self.chapter_seconds) - 1)
-        if wants_end:
-            desired_chapter -= 1
-
-        self.chapter_table_open.click()
-        self.page.wait_for_timeout(1000)
-
+def _find_bdata_in_page(page) -> Optional[dict]:
+    """Searches all frames for decoded BIF.map / window.bData via JS evaluation or inline script JSON."""
+    js_extract = """() => {
+        if (typeof window === 'undefined') return null;
+        if (window.BIF && window.BIF.map && window.BIF.map.spine) {
+            const map = window.BIF.map;
+            const comps = (window.BIF.objects && (
+                (window.BIF.objects.spool && window.BIF.objects.spool.components) ||
+                (window.BIF.objects.compass && window.BIF.objects.compass.spool && window.BIF.objects.compass.spool.components)
+            )) || [];
+            const spine = map.spine.map((item, i) => ({
+                ...item,
+                "audio-duration": item["audio-duration"] ?? (comps[i] && comps[i].durationMilliseconds ? comps[i].durationMilliseconds / 1000 : 0),
+                "_comp_l": (comps[i] && typeof comps[i]._l === "function") ? comps[i]._l() : null,
+            }));
+            return {
+                spine,
+                nav: map.nav || {},
+                cover: map.cover || {},
+            };
+        }
+        return (window.bData && window.bData.spine) ? window.bData : null;
+    }"""
+    for frame in page.frames:
         try:
-            chapter_dialog_table = self.page.locator('.chapter-dialog-table').first
-            chapter_title_elements = chapter_dialog_table.locator('.chapter-dialog-row-button').all()
-            if desired_chapter < len(chapter_title_elements):
-                chapter_title_elements[desired_chapter].click()
-                self.wait_for_location_near(self.chapter_seconds[desired_chapter], timeout_ms=8000)
-            else:
-                raise ValueError(f"Chapter out of range: {desired_chapter}")
-        finally:
-            self.page.keyboard.press("Escape")
-            self.page.wait_for_timeout(1000)
+            data = frame.evaluate(js_extract)
+            if isinstance(data, dict) and "spine" in data:
+                return data
+        except Exception:
+            pass
 
-        if wants_end:
-            self.get_current_location()
-            self.move_forward_chapter(target_seconds_opt=self.chapter_seconds[-1])
-            self.page.wait_for_timeout(1000)
+    for frame in page.frames:
+        try:
+            data = _extract_bdata_from_html(frame.content())
+            if data is not None:
+                return data
+        except Exception:
+            pass
+    return None
 
-        return self.get_current_location()
 
-    def chapter_containing(self, s: int) -> int:
-        candidate = None
-        for i, start in enumerate(self.chapter_seconds[:-1]):
-            if s >= start and s < self.chapter_seconds[i+1]:
-                candidate = i
-        return candidate if candidate is not None else len(self.chapter_seconds) - 2
+def _extract_chapters_from_bdata(book_info: dict, book_title: str) -> list[Tuple[str, str, str]]:
+    """Extracts (title, start_hms, end_hms) chapter markers from OverDrive's window.bData."""
+    spine = book_info.get("spine", [])
+    cumulative_starts: list[float] = []
+    running = 0.0
+    for part in spine:
+        cumulative_starts.append(running)
+        running += float(part.get("audio-duration", 0))
 
+    raw_chapters: list[Tuple[str, float]] = []
+    toc = book_info.get("nav", {}).get("toc", [])
+    for idx, chapter in enumerate(toc):
+        path = chapter.get("path", "")
+        part_match = re.search(r"Part(\d+)", path, re.IGNORECASE)
+        if not part_match:
+            continue
+        part_idx = int(part_match.group(1)) - 1
+        if not (0 <= part_idx < len(cumulative_starts)):
+            continue
+        timepoint = 0.0
+        if "#" in path:
+            try:
+                timepoint = float(path.split("#", 1)[1])
+            except ValueError:
+                timepoint = 0.0
+        title = (chapter.get("title") or f"Chapter {idx + 1}").strip()
+        raw_chapters.append((title, cumulative_starts[part_idx] + timepoint))
+
+    if not raw_chapters:
+        return [(book_title or "Chapter 1", "00:00:00", to_hms(int(running)))]
+
+    markers: list[Tuple[str, str, str]] = []
+    for i, (title, start_sec) in enumerate(raw_chapters):
+        end_sec = raw_chapters[i + 1][1] if i + 1 < len(raw_chapters) else running
+        markers.append((title, to_hms(int(start_sec)), to_hms(int(end_sec))))
+    return markers
+
+
+def _get_highres_cover_url(info_json_path: pathlib.Path) -> Optional[str]:
+    """Builds a high-resolution Libby CDN cover URL from Thunder API info.json."""
+    if not info_json_path.exists():
+        return None
+    print(f"Reading Thunder API metadata from {info_json_path} to locate high-res cover image...")
+    try:
+        with open(info_json_path, "r", encoding="utf-8") as f:
+            meta = json.load(f)
+        covers = meta.get("covers", {})
+        orig_href = next(
+            (covers[key]["href"] for key in ("cover510Wide", "cover300Wide", "cover150Wide")
+             if key in covers and covers[key].get("href")),
+            None,
+        )
+        if not orig_href:
+            return None
+        path = urlparse(orig_href).path
+        for old_tag, old_upper, old_lower in (
+            ("ImageType-150", "IMG150.JPG", "img150.jpg"),
+            ("ImageType-400", "IMG400.JPG", "img400.jpg"),
+        ):
+            if old_tag in path:
+                path = path.replace(old_tag, "ImageType-100").replace(old_upper, "IMG100.JPG").replace(old_lower, "img100.jpg")
+        cover_url = f"https://ic.od-cdn.com/resize?type=auto&width=1400&quality=95&force=true&height=1400&url={quote_plus(path)}"
+        print(f"Constructed Libby CDN high-res cover URL: {cover_url}")
+        return cover_url
+    except Exception as e:
+        print(f"Warning: Failed to extract cover from Thunder metadata JSON: {e}")
+        return None
 
